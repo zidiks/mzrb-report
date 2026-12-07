@@ -428,8 +428,12 @@ function Save-MergedReport($s,[string]$output,[bool]$final){
   $presentation=Get-ReportPresentation $plan
   if($plan.Rows.Count -gt 65000 -or $presentation.EndRow -gt 65536){throw 'Слишком много строк для формата XLS с учётом сводки перераспределений.'}
   $widths=Compact-Columns $ws
-  $donor=$book.Worksheets.Add();[void]$ws.Range("A9:M$($basis.TotalRow-1)").Copy($donor.Range('A1'));[void]$donor.UsedRange.ClearContents()
-  [void]$ws.Rows.Item("9:$($basis.TotalRow-1)").Delete();[void]$ws.Rows.Item("9:$($plan.Rows.Count+8)").Insert()
+  $donor=$null
+  if($plan.Rows.Count){
+   $donor=$book.Worksheets.Add();[void]$ws.Range("A9:M$($basis.TotalRow-1)").Copy($donor.Range('A1'));[void]$donor.UsedRange.ClearContents()
+  }
+  [void]$ws.Rows.Item("9:$($basis.TotalRow-1)").Delete()
+  if($plan.Rows.Count){[void]$ws.Rows.Item("9:$($plan.Rows.Count+8)").Insert()}
   $row=9
   foreach($item in $plan.Rows){
    $styleRow=if($item.Row -gt 0){$item.Row-8}else{1}
@@ -441,10 +445,15 @@ function Save-MergedReport($s,[string]$output,[bool]$final){
    if($item.Row -le 0){$ws.Range("B${row}:E${row}").WrapText=$true;[void]$ws.Rows.Item($row).AutoFit()}
    $row++
   }
-  $donor.Delete();$total=$row;$grand=$row+1
-  $ws.Range("B9:G$($total-1)").WrapText=$true;[void]$ws.Range("A9:M$($total-1)").Rows.AutoFit()
+  $total=$row;$grand=$row+1
+  if($plan.Rows.Count){
+   $donor.Delete()
+   $ws.Range("B9:G$($total-1)").WrapText=$true;[void]$ws.Range("A9:M$($total-1)").Rows.AutoFit()
+  }
   [void]$ws.Range("A${total}:M${grand}").ClearContents()
-  foreach($c in @('F','H','I','J','K','L','M')){$ws.Range("$c$total").Formula="=SUM(${c}9:${c}$($total-1))"}
+  foreach($c in @('F','H','I','J','K','L','M')){
+   $ws.Range("$c$total").Formula=if($plan.Rows.Count){"=SUM(${c}9:${c}$($total-1))"}else{'=0'}
+  }
   Set-ExcelText $ws $total 5 'ИТОГО:';Set-ExcelText $ws $grand 5 'ВСЕГО:'
   $ws.Range("F$grand").Formula="=SUM(F$total,I$total,J$total,K$total,L$total,M$total)"
   Apply-ReportPresentation $ws $plan $presentation
@@ -586,30 +595,43 @@ function Merge-AutomaticContracts($s,$basis){
   if($source.Fields.Contains('Redistribution')){Add-OutputRedistribution $rows $members $primary (Money $source.Amounts['Redistribution']) $changes $sources}
 
  }
- $layout=Finalize-OutputRows $rows $s
+ $sortNames=Get-SupplierSortNames $sets $s
+ $layout=Finalize-OutputRows $rows $s $sortNames
  foreach($note in $layout.Notes){$notes.Add($note)}
  $total=[decimal]0;foreach($r in $layout.Rows){foreach($i in @(5,8,9,10,11,12)){$total+=Money $r.Values[$i]}}
  return [pscustomobject]@{Rows=$layout.Rows;Changes=$changes.ToArray();Skipped=$skipped.ToArray();Notes=$notes.ToArray();MatchedContracts=$matched;Total=$total;PositionCount=$layout.PositionCount;RemovedRows=$layout.Removed;AddedContracts=$addedSets.Count;ContractBlocks=$layout.ContractBlocks}
 }
 
-function Has-OutputRowData($row){
- if((Text $row.Values[1]) -ne ''){return $true}
+function Has-OutputRowData($row,[switch]$IgnoreDrugName){
+ if(-not $IgnoreDrugName -and (Text $row.Values[1]) -ne ''){return $true}
  $institution=Text $row.Values[6]
  if($institution -ne '' -and $institution -notmatch '^[\s"''«»“”〃]+$'){return $true}
  foreach($i in @(5,7,8,9,10,11,12)){if((Money $row.Values[$i]) -ne 0){return $true}}
  return $false
 }
-function Finalize-OutputRows($rows,$session=$null){
+function Finalize-OutputRows($rows,$session=$null,$sortNames=$null){
  Clean-InstitutionNames $rows
+ # Omit this contract when the selected month has no amounts or institution data.
+ $excluded=@()
+ $targetIds=@($rows | Where-Object {$_.IsMain -and (Contract-Key $_.Values[3]) -eq '376/26/1-23'} | ForEach-Object {$_.Identity})
+ if($targetIds.Count){
+  $withData=$rows | Where-Object {
+   ($_.Identity -in $targetIds -or $_.ParentKey -in $targetIds) -and (Has-OutputRowData $_ -IgnoreDrugName)
+  } | Select-Object -First 1
+  if($null -eq $withData){$excluded=$targetIds}
+ }
  $kept=New-Object Collections.Generic.List[object];$removed=New-Object Collections.Generic.List[object]
  foreach($row in $rows){
-  $useful=Has-OutputRowData $row
-  if(-not $useful -and $row.IsMain){
-   $useful=@($rows | Where-Object {$_.ParentKey -eq $row.Identity -and (Has-OutputRowData $_)}).Count -gt 0
+  $useful=$false
+  if($row.Identity -notin $excluded -and $row.ParentKey -notin $excluded){
+   $useful=Has-OutputRowData $row
+   if(-not $useful -and $row.IsMain){
+    $useful=@($rows | Where-Object {$_.ParentKey -eq $row.Identity -and (Has-OutputRowData $_)}).Count -gt 0
+   }
   }
   if($useful){$kept.Add($row)}else{$removed.Add([pscustomobject]@{BasisRow=$row.Row;Contract=$row.Values[3];Supplier=$row.Values[2];Date=$row.Values[4]})}
  }
- $arranged=if($null -ne $session){Arrange-ReportRows $kept $session}else{[pscustomobject]@{Rows=$kept.ToArray();Blocks=@();Notes=@()}}
+ $arranged=if($null -ne $session){Arrange-ReportRows $kept $session $sortNames}else{[pscustomobject]@{Rows=$kept.ToArray();Blocks=@();Notes=@()}}
  $main=@($arranged.Rows | Where-Object {$_.IsMain -and -not $_.IsRedistribution})
  foreach($row in $arranged.Rows){$row.Values[0]=$null}
  $number=0
@@ -706,7 +728,105 @@ function Clean-InstitutionNames($rows){
   }elseif($name){$lastName=$name}
  }
 }
-function Arrange-ReportRows($rows,$session){
+function Supplier-NameWords($value){
+ $name=(Text $value).ToLowerInvariant()
+ $separator=$name.LastIndexOf(',')
+ if($separator -ge 0 -and (Supplier-Residency ($name.Substring($separator+1))) -lt 2){$name=$name.Substring(0,$separator)}
+ $letters=@{
+  'а'='a';'б'='b';'в'='v';'г'='g';'д'='d';'е'='e';'ё'='e';'ж'='zh';'з'='z';'и'='i';'й'='y'
+  'к'='k';'л'='l';'м'='m';'н'='n';'о'='o';'п'='p';'р'='r';'с'='s';'т'='t';'у'='u';'ф'='f'
+  'х'='kh';'ц'='ts';'ч'='ch';'ш'='sh';'щ'='shch';'ъ'='';'ы'='y';'ь'='';'э'='e';'ю'='yu';'я'='ya';'і'='i';'ў'='u'
+ }
+ $latin=[regex]::Replace($name,'[а-яёіў]',{param($match) $letters[$match.Value]})
+ $latin=[regex]::Replace($latin.Normalize([Text.NormalizationForm]::FormD),'\p{Mn}','')
+ $words=@($latin -split '[^\p{L}\p{N}]+' | Where-Object {$_ -and $_ -notin @('ooo','oao','zao','ao','chup','rup','llc','ltd','sia','jsc','pjsc','gmbh','inc')})
+ # English -tion and its Cyrillic rendering can have the same sound.
+ return ($words | ForEach-Object {$_ -replace 'tion$','shen' -replace 'oushen$','oshen'})
+}
+function Get-NameEditDistance([string]$left,[string]$right){
+ $previous=New-Object 'int[]' ($right.Length+1)
+ $current=New-Object 'int[]' ($right.Length+1)
+ for($j=0;$j -le $right.Length;$j++){$previous[$j]=$j}
+ for($i=1;$i -le $left.Length;$i++){
+  $current[0]=$i
+  for($j=1;$j -le $right.Length;$j++){
+   $cost=if($left[$i-1] -eq $right[$j-1]){0}else{1}
+   $removeOrInsert=[Math]::Min($previous[$j]+1,$current[$j-1]+1)
+   $current[$j]=[Math]::Min($removeOrInsert,$previous[$j-1]+$cost)
+  }
+  $swap=$previous;$previous=$current;$current=$swap
+ }
+ return $previous[$right.Length]
+}
+function Test-SimilarSupplierNames($left,$right){
+ $a=@(Supplier-NameWords $left);$b=@(Supplier-NameWords $right)
+ if(-not $a.Count -or -not $b.Count){return $false}
+ $inOrderA=$a -join '';$inOrderB=$b -join ''
+ $sortedA=($a | Sort-Object -Culture en-US) -join ''
+ $sortedB=($b | Sort-Object -Culture en-US) -join ''
+ if($inOrderA -eq $inOrderB -or $sortedA -eq $sortedB){return $true}
+ $length=[Math]::Max($inOrderA.Length,$inOrderB.Length)
+ # Similarity is one minus edit distance divided by the longer name length.
+ # Very long cells can still match exactly without a quadratic fuzzy comparison.
+ $allowedEdits=[Math]::Floor($length * [decimal]0.30)
+ if($length -gt 160 -or [Math]::Abs($inOrderA.Length-$inOrderB.Length) -gt $allowedEdits){return $false}
+ if((Get-NameEditDistance $inOrderA $inOrderB) -le $allowedEdits){return $true}
+ return (Get-NameEditDistance $sortedA $sortedB) -le $allowedEdits
+}
+function Get-SupplierSortNames($basisSets,$session){
+ $fromBasis=@{};$fromLedger=@{}
+ $result=@{FromBasis=$fromBasis;FromLedger=$fromLedger}
+ $basisByContract=@{}
+ foreach($set in $basisSets){
+  if(-not $set.Contract -or $set.Contract -eq '@DISTRIBUTOR' -or -not $set.Date){continue}
+  $key=$set.Contract+'|'+$set.Date
+  if($basisByContract.ContainsKey($key)){$basisByContract[$key]=$null}else{$basisByContract[$key]=$set}
+ }
+ $ledgerByContract=@{}
+ foreach($record in $session.AllContracts){
+  $contract=Contract-Key $record.Contract;$date=Source-DateKey $record.ContractDate
+  if(-not $contract -or $contract -eq '@DISTRIBUTOR' -or -not $date){continue}
+  $key=$contract+'|'+$date
+  if($ledgerByContract.ContainsKey($key)){$ledgerByContract[$key]=$null}else{$ledgerByContract[$key]=$record}
+ }
+ $drugsByGroup=@{}
+ foreach($line in $session.Lines){
+  $drug=Normal $line.Name
+  if(-not $drug -or $line.Name -eq 'Укажите наименование'){continue}
+  if(-not $drugsByGroup.ContainsKey($line.Group)){$drugsByGroup[$line.Group]=@{}}
+  $drugsByGroup[$line.Group][$drug]=$true
+ }
+ $evidence=@{}
+ foreach($key in $ledgerByContract.Keys){
+  $source=$ledgerByContract[$key];$basis=$basisByContract[$key]
+  if($null -eq $source -or $null -eq $basis -or -not $basis.Supplier){continue}
+  $sourceName=Normal $source.Supplier;$drugs=$drugsByGroup[$source.Id]
+  if(-not $sourceName -or -not $drugs){continue}
+  $sameDrug=$basis.Rows | Where-Object {$drugs[(Normal $_.Values[1])]} | Select-Object -First 1
+  if($null -eq $sameDrug){continue}
+  if(-not $evidence.ContainsKey($sourceName)){$evidence[$sourceName]=@{Supplier=$source.Supplier;Contracts=@{};Candidates=@{}}}
+  $entry=$evidence[$sourceName];$entry.Contracts[$basis.Contract]=$true
+  $candidate=$basis.Rows[0]
+  $known=$entry.Candidates[$basis.Supplier]
+  if($null -eq $known -or $candidate.Row -lt $known.Row){$entry.Candidates[$basis.Supplier]=$candidate}
+ }
+ foreach($sourceName in $evidence.Keys){
+  $entry=$evidence[$sourceName]
+  if($entry.Contracts.Count -lt 2 -or $entry.Candidates.Count -ne 1){continue}
+  $candidate=@($entry.Candidates.Values)[0]
+  $name=Text $candidate.Values[2];$basisName=Normal $name
+  $sourceRank=Supplier-Residency $entry.Supplier;$basisRank=Supplier-Residency $name
+  if($sourceRank -lt 2 -and $basisRank -lt 2 -and $sourceRank -ne $basisRank){continue}
+  if(-not (Test-SimilarSupplierNames $name $entry.Supplier)){continue}
+  $known=$fromBasis[$basisName]
+  if($null -eq $known -or $candidate.Row -lt $known.Row){$fromBasis[$basisName]=$candidate}
+  $fromLedger[$sourceName]=$basisName
+ }
+ foreach($key in @($fromBasis.Keys)){$fromBasis[$key]=Text $fromBasis[$key].Values[2]}
+ foreach($key in @($fromLedger.Keys)){$fromLedger[$key]=$fromBasis[$fromLedger[$key]]}
+ return $result
+}
+function Arrange-ReportRows($rows,$session,$sortNames=$null){
  $groups=[ordered]@{};$children=@{};$used=@{};$unknown=New-Object Collections.Generic.List[string]
  foreach($r in $rows){
   if($r.IsMain -and -not $r.IsRedistribution){
@@ -729,11 +849,17 @@ function Arrange-ReportRows($rows,$session){
   $g | Add-Member NoteProperty SortedMain $sorted -Force
   $g | Add-Member NoteProperty ScriptRank (Name-ScriptRank $sorted[0].Values[1]) -Force
   $g | Add-Member NoteProperty SortName (Name-SortText $sorted[0].Values[1]) -Force
-  $g | Add-Member NoteProperty SortSupplierRank (Name-ScriptRank $sorted[0].Values[2]) -Force
-  $g | Add-Member NoteProperty SortSupplier (Name-SortText $sorted[0].Values[2]) -Force
+  $supplier=Text $sorted[0].Values[2]
+  if($null -ne $sortNames){
+   $byName=if($g.OriginalRow -gt 0){$sortNames.FromBasis}else{$sortNames.FromLedger}
+   $alias=$byName[(Normal $supplier)]
+   if($alias){$supplier=$alias}
+  }
+  $g | Add-Member NoteProperty SortSupplierRank (Name-ScriptRank $supplier) -Force
+  $g | Add-Member NoteProperty SortSupplier (Name-SortText $supplier) -Force
  }
  $ordered=New-Object Collections.Generic.List[object];$blocks=New-Object Collections.Generic.List[object]
- foreach($g in @($groups.Values | Sort-Object Residency,ScriptRank,SortName,SortSupplierRank,SortSupplier,Key -Culture ru-RU)){
+ foreach($g in @($groups.Values | Sort-Object Residency,SortSupplierRank,SortSupplier,ScriptRank,SortName,Key -Culture ru-RU)){
   $start=$ordered.Count;$products=New-Object Collections.Generic.List[object];$redis=New-Object Collections.Generic.List[object]
   foreach($main in $g.SortedMain){
    $first=$ordered.Count;$ordered.Add($main);$used[$main.Identity]=$true
