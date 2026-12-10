@@ -862,6 +862,18 @@ function Get-SupplierSortNames($basisSets,$session){
  return $result
 }
 function Arrange-ReportRows($rows,$session,$sortNames=$null){
+ $supplierPriorities=@{
+  'наццентрядерныхисследованийпольша'=0
+  'всерегиональноеобъединениеизотоп'=1
+ }
+ # Extend the priority to 1C names already confirmed by supplier matching.
+ if($null -ne $sortNames){
+  foreach($name in $sortNames.FromLedger.Keys){
+   if(-not $supplierPriorities.ContainsKey($name)){continue}
+   $basisName=Normal $sortNames.FromLedger[$name]
+   if(-not $supplierPriorities.ContainsKey($basisName)){$supplierPriorities[$basisName]=$supplierPriorities[$name]}
+  }
+ }
  $groups=[ordered]@{};$children=@{};$used=@{};$unknown=New-Object Collections.Generic.List[string]
  foreach($r in $rows){
   if($r.IsMain -and -not $r.IsRedistribution){
@@ -885,16 +897,20 @@ function Arrange-ReportRows($rows,$session,$sortNames=$null){
   $g | Add-Member NoteProperty ScriptRank (Name-ScriptRank $sorted[0].Values[1]) -Force
   $g | Add-Member NoteProperty SortName (Name-SortText $sorted[0].Values[1]) -Force
   $supplier=Text $sorted[0].Values[2]
+  $priority=$supplierPriorities[(Normal $supplier)]
   if($null -ne $sortNames){
    $byName=if($g.OriginalRow -gt 0){$sortNames.FromBasis}else{$sortNames.FromLedger}
    $alias=$byName[(Normal $supplier)]
    if($alias){$supplier=$alias}
   }
+  if($null -eq $priority){$priority=$supplierPriorities[(Normal $supplier)]}
+  if($null -eq $priority){$priority=2}
+  $g | Add-Member NoteProperty SupplierPriority $priority -Force
   $g | Add-Member NoteProperty SortSupplierRank (Name-ScriptRank $supplier) -Force
   $g | Add-Member NoteProperty SortSupplier (Name-SortText $supplier) -Force
  }
  $ordered=New-Object Collections.Generic.List[object];$blocks=New-Object Collections.Generic.List[object]
- foreach($g in @($groups.Values | Sort-Object Residency,SortSupplierRank,SortSupplier,ScriptRank,SortName,Key -Culture ru-RU)){
+ foreach($g in @($groups.Values | Sort-Object SupplierPriority,Residency,SortSupplierRank,SortSupplier,ScriptRank,SortName,Key -Culture ru-RU)){
   $start=$ordered.Count;$products=New-Object Collections.Generic.List[object];$redis=New-Object Collections.Generic.List[object]
   foreach($main in $g.SortedMain){
    $first=$ordered.Count;$ordered.Add($main);$used[$main.Identity]=$true
