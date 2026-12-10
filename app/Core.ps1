@@ -130,23 +130,43 @@ function Analyze-Matrix($raw,$template,[string]$source,[string]$templatePath,[st
   $block.Supplier=($supplier -join ' ').Replace('- ','');$date=Parse-Date (Cell $raw ($block.Row+1) 7);$block.ContractDate=if($null -ne $date){$date.ToString('dd.MM.yyyy')}else{Text (Cell $raw ($block.Row+1) 7)}
   $notes=New-Object Collections.Generic.List[string];$review=$false
   $conversion=[decimal]0;$commission=Sum-Events $events 'Commission';$commEvents=@($events | Where-Object {$_.Category -eq 'Commission' -and $_.Amount -ne 0});$expEvents=@($events | Where-Object {$_.Category -eq 'Expenses' -and $_.Amount -ne 0})
+  $conversionResolved=$false
   foreach($ev in $commEvents){
    $normal=@($costs | Where-Object {$_.Commission20 -eq $ev.Amount})
    $swapped=@($costs | Where-Object {$cost=$_;$cost.Conversion18 -eq $ev.Amount -and $cost.Commission20 -ne 0 -and @($expEvents | Where-Object {$_.Amount -eq $cost.Commission20}).Count -gt 0})
    if($normal.Count -gt 0){
     if($expEvents.Count -eq 0){continue}
     $components=@($normal | ForEach-Object {$_.Conversion18} | Select-Object -Unique)
-    if($components.Count -eq 1){$conversion+=$components[0];$notes.Add("Комиссия из строки $($ev.Row) совпала с колонкой 20; покупка валюты $($components[0]) — из колонки 18.")}else{$review=$true;$notes.Add('Одинаковой комиссии соответствуют разные расходы покупки валюты. Проверьте распределение.')}
+    if($components.Count -eq 1){
+     $conversion+=$components[0]
+     $conversionResolved=$conversionResolved -or ($components[0] -ne 0)
+     if($components[0] -ne 0){$notes.Add("Комиссия из строки $($ev.Row) совпала с колонкой 20; покупка валюты $($components[0]) — из колонки 18.")}
+    }else{$review=$true;$notes.Add('Одинаковой комиссии соответствуют разные расходы покупки валюты. Проверьте распределение.')}
    }elseif($swapped.Count -gt 0){
     $pairs=@($swapped | Group-Object Conversion18,Commission20)
-    if($pairs.Count -eq 1){$cost=$swapped[0];$conversion+=$cost.Conversion18;$commission+=$cost.Commission20-$ev.Amount;$notes.Add('Перепутанные метки подтверждены выбранными суммами и колонками 18/20.');$review=$true}else{$review=$true;$notes.Add('Несколько вариантов расшифровки колонок 18/20.')}
+    if($pairs.Count -eq 1){$cost=$swapped[0];$conversion+=$cost.Conversion18;$conversionResolved=$true;$commission+=$cost.Commission20-$ev.Amount;$notes.Add('Перепутанные метки подтверждены выбранными суммами и колонками 18/20.');$review=$true}else{$review=$true;$notes.Add('Несколько вариантов расшифровки колонок 18/20.')}
    }elseif($expEvents.Count -gt 0 -and @($costs | Where-Object {$_.Conversion18 -ne 0}).Count -gt 0){$review=$true;$notes.Add('Не найдена однозначная связь месячной комиссии с колонками 18/20.')}
   }
   if($commEvents.Count -eq 0){foreach($ev in $expEvents){
    $candidates=@($costs | Where-Object {$_.Conversion18 -ne 0 -and [Math]::Abs($_.Conversion18-$ev.Amount) -le 0.01} | ForEach-Object {$_.Conversion18} | Select-Object -Unique)
    $otherMatch=@($costs | Where-Object {$_.Other21 -ne 0 -and [Math]::Abs($_.Other21-$ev.Amount) -le 0.01}).Count -gt 0
-   if($candidates.Count -eq 1 -and -not $otherMatch){$conversion+=$candidates[0]}elseif(@($costs | Where-Object {$_.Conversion18 -ne 0}).Count -gt 0){$review=$true;$notes.Add("Строка $($ev.Row): распределение расходов требует проверки по колонкам 18–21.")}
+   if($candidates.Count -eq 1 -and -not $otherMatch){$conversion+=$candidates[0];$conversionResolved=$true}elseif(@($costs | Where-Object {$_.Conversion18 -ne 0}).Count -gt 0){$review=$true;$notes.Add("Строка $($ev.Row): распределение расходов требует проверки по колонкам 18–21.")}
   }}
+  # A separate payment can carry conversion even when the commission's payment does not.
+  # Require both a payment date and a ledger entry for this month on that row.
+  if(-not $conversionResolved -and $expEvents.Count -eq 1){
+   $monthlyRows=@($events | Where-Object {$_.Category -in @('Expenses','Fx') -and $_.Amount -ne 0} | ForEach-Object {$_.Row})
+   $separatePayments=@($costs | Where-Object {
+    $paid=Parse-Date $_.PaymentDate
+    $_.Conversion18 -ne 0 -and $_.Commission20 -eq 0 -and $_.Row -in $monthlyRows -and
+     $null -ne $paid -and $paid.Month -eq $period.Month -and $paid.Year -eq $period.Year
+   })
+   if($separatePayments.Count -eq 1){
+    $payment=$separatePayments[0]
+    $conversion=$payment.Conversion18
+    $notes.Add("Покупка валюты $conversion — из отдельной платёжной строки $($payment.Row).")
+   }
+  }
   $unsafeCosts=$review
   $known=@();$key=Normal $block.Contract;if($refs.ContainsKey($key)){$known=@($refs[$key].ToArray())}
   if($names.Count -gt 1){$joined=($names -join ' ').Replace('- ','-');$match=@($known | Where-Object {(Normal $_) -eq (Normal $joined)});$continuation=$true;for($i=1;$i -lt $names.Count;$i++){if($names[$i].Length -gt 2 -and -not [char]::IsLower($names[$i][0])){$continuation=$false}}
@@ -304,7 +324,17 @@ function Write-Audit($s,[string]$path){
 }
 
 # Two-input reports: the 1C book owns all rows and metadata; the ledger supplies explicit replacements.
-function Contract-Key($value){$key=[regex]::Replace((Text $value).ToUpperInvariant(),'\s','').TrimStart([char]'№');if((Normal $key) -match '^дистриб.*контр') {return '@DISTRIBUTOR'};return $key}
+$script:ContractAliases=@{
+ 'дистрибсоглбн'='@DISTRIBUTOR-AGREEMENT'
+ 'дистрибьюторскоесоглашение'='@DISTRIBUTOR-AGREEMENT'
+}
+function Contract-Key($value){
+ $key=[regex]::Replace((Text $value).ToUpperInvariant(),'\s','').TrimStart([char]'№')
+ $name=Normal $key
+ if($script:ContractAliases.ContainsKey($name)){return $script:ContractAliases[$name]}
+ if($name -match '^дистриб.*контр'){return '@DISTRIBUTOR'}
+ return $key
+}
 function Read-Basis($matrix,[datetime]$period){
  if(-not (Text (Cell $matrix 6 3)).Contains('лекарственного') -or (Text (Cell $matrix 7 11)) -ne 'номер'){throw 'В файле 1С не найдена структура отчёта МЗ РБ (заголовки строк 6–8).'}
  $date=Parse-Date (Cell $matrix 4 17)
@@ -501,11 +531,16 @@ function Basis-ContractSets($basis){
  return @($sets.Values)
 }
 function Match-ContractSet($sets,$s,$group){
- $candidates=@($sets | Where-Object {$_.Contract -eq (Contract-Key $group.Contract)})
- if($candidates.Count -le 1){return $candidates}
+ $contract=Contract-Key $group.Contract
+ $candidates=@($sets | Where-Object {$_.Contract -eq $contract})
+ if(-not $candidates.Count -or ($contract -ne '@DISTRIBUTOR-AGREEMENT' -and $candidates.Count -eq 1)){return $candidates}
  $line=@($s.Lines | Where-Object {$_.Group -eq $group.Id})[0]
  if($null -eq $line){$line=$group}
  $date=Source-DateKey $line.ContractDate
+ if($contract -eq '@DISTRIBUTOR-AGREEMENT'){
+  if(-not $date -or -not $line.Supplier){return @()}
+  return @($candidates | Where-Object {$_.Date -eq $date -and (Test-SimilarSupplierNames $_.Rows[0].Values[2] $line.Supplier)})
+ }
  if($date){$dated=@($candidates | Where-Object {$_.Date -eq $date});if($dated.Count){$candidates=$dated}}
  if($candidates.Count -gt 1){
   $supplier=Normal $line.Supplier
@@ -778,14 +813,14 @@ function Get-SupplierSortNames($basisSets,$session){
  $result=@{FromBasis=$fromBasis;FromLedger=$fromLedger}
  $basisByContract=@{}
  foreach($set in $basisSets){
-  if(-not $set.Contract -or $set.Contract -eq '@DISTRIBUTOR' -or -not $set.Date){continue}
+  if(-not $set.Contract -or $set.Contract -in @('@DISTRIBUTOR','@DISTRIBUTOR-AGREEMENT') -or -not $set.Date){continue}
   $key=$set.Contract+'|'+$set.Date
   if($basisByContract.ContainsKey($key)){$basisByContract[$key]=$null}else{$basisByContract[$key]=$set}
  }
  $ledgerByContract=@{}
  foreach($record in $session.AllContracts){
   $contract=Contract-Key $record.Contract;$date=Source-DateKey $record.ContractDate
-  if(-not $contract -or $contract -eq '@DISTRIBUTOR' -or -not $date){continue}
+  if(-not $contract -or $contract -in @('@DISTRIBUTOR','@DISTRIBUTOR-AGREEMENT') -or -not $date){continue}
   $key=$contract+'|'+$date
   if($ledgerByContract.ContainsKey($key)){$ledgerByContract[$key]=$null}else{$ledgerByContract[$key]=$record}
  }
