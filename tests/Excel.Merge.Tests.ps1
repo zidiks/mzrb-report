@@ -50,7 +50,10 @@ try{
  Assert ($ws.Range('F4').MergeArea.HorizontalAlignment -eq -4108 -and $ws.Range('F4').MergeArea.VerticalAlignment -eq -4108) 'Period header must be centered in its merged block'
  Assert ($ws.Range('A9').MergeArea.Rows.Count -eq 2 -and $ws.Range('A11').Value2 -eq '2') 'One number per contract, including institution continuation rows'
  Assert ($ws.Range('D9').MergeArea.Rows.Count -eq 2 -and $ws.Range('B9').MergeArea.Rows.Count -eq 2) 'Contract/product metadata not merged'
- Assert ($ws.Range('F17').HasFormula -and $ws.Range('F17').Value2 -eq 0 -and $ws.Range('F19').HasFormula -and $ws.Range('F19').Value2 -eq 1098) 'Redistribution footer formulas failed'
+ Assert ($ws.Range('F17').HasFormula -and $ws.Range('F17').Value2 -eq 0 -and $ws.Range('F19').Formula -eq '=F12-F17' -and $ws.Range('F19').Value2 -eq 1100) 'Redistribution footer must start from the transfer subtotal'
+ foreach($address in @('M6','M9','M10','M12')){
+  Assert ($ws.Range($address).MergeArea.Borders.Item(10).LineStyle -eq 1) 'Visible right edge must include header, empty amounts and subtotal'
+ }
  Assert ($ws.UsedRange.Columns.Count -eq 13) 'Phantom columns remain'
  Assert (Test-Path -LiteralPath (Join-Path $dir 'Проверки\result.html')) 'Merge audit missing'
  Write-Output ('Excel '+$excel.Version+': two-file export round trip passed')

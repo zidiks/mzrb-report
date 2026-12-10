@@ -913,7 +913,12 @@ function Arrange-ReportRows($rows,$session,$sortNames=$null){
 }
 function Get-ReportPresentation($plan){
  $total=9+$plan.Rows.Count;$grand=$total+1;$details=New-Object Collections.Generic.List[object]
- for($i=0;$i -lt $plan.Rows.Count;$i++){if($plan.Rows[$i].IsRedistribution){$details.Add([pscustomobject]@{TableRow=9+$i;Amount=(Money $plan.Rows[$i].Values[5]);ParentKey=$plan.Rows[$i].ParentKey})}}
+ $transferTotal=[decimal]0
+ for($i=0;$i -lt $plan.Rows.Count;$i++){
+  $row=$plan.Rows[$i];$amount=Money $row.Values[5]
+  $transferTotal+=$amount
+  if($row.IsRedistribution){$details.Add([pscustomobject]@{TableRow=9+$i;Amount=$amount;ParentKey=$row.ParentKey})}
+ }
  $heading=$grand+3;$first=$heading+1;$sumRow=$first+$details.Count;$before=$sumRow+2
  $redisTotal=[decimal]0;foreach($d in $details){$redisTotal+=$d.Amount}
  $merges=New-Object Collections.Generic.List[object]
@@ -927,7 +932,7 @@ function Get-ReportPresentation($plan){
    if(@($values).Count -eq 1 -and (Text $values) -ne ''){$merges.Add([pscustomobject]@{Column=$column;FirstRow=9+$product.StartIndex;LastRow=9+$product.EndIndex})}
   }}}
  }
- return [pscustomobject]@{TotalRow=$total;GrandRow=$grand;FooterHeading=$heading;FooterFirst=$first;FooterSum=$sumRow;BeforeRow=$before;EndRow=$before;Redistributions=$details.ToArray();RedistributionTotal=$redisTotal;TotalBeforeRedistribution=($plan.Total-$redisTotal);Merges=$merges.ToArray();NumberFormat=(Report-NumberFormat);MoneyFormats=(Get-ReportMoneyFormats $plan.Rows);GrandFormat=(Spaced-ReportNumberFormat $plan.Total)}
+ return [pscustomobject]@{TotalRow=$total;GrandRow=$grand;FooterHeading=$heading;FooterFirst=$first;FooterSum=$sumRow;BeforeRow=$before;EndRow=$before;Redistributions=$details.ToArray();RedistributionTotal=$redisTotal;TotalBeforeRedistribution=($transferTotal-$redisTotal);Merges=$merges.ToArray();NumberFormat=(Report-NumberFormat);MoneyFormats=(Get-ReportMoneyFormats $plan.Rows);GrandFormat=(Spaced-ReportNumberFormat $plan.Total)}
 }
 
 function Set-ReportMoneyFormats($sheet,$presentation){
@@ -946,6 +951,8 @@ function Apply-ReportPresentation($sheet,$plan,$presentation){
   $range=$sheet.Range($sheet.Cells.Item($m.FirstRow,$m.Column),$sheet.Cells.Item($m.LastRow,$m.Column))
   [void]$range.Merge();$range.VerticalAlignment=-4108;$range.WrapText=$true
  }
+ $rightEdge=$sheet.Range("M6:M$($presentation.TotalRow)").Borders.Item(10)
+ $rightEdge.LineStyle=1;$rightEdge.Weight=2
  $heading=$presentation.FooterHeading
  [void]$sheet.Range("D${heading}:E${heading}").Merge();Set-ExcelText $sheet $heading 4 'Перераспределения'
  $sheet.Range("D${heading}:F${heading}").Font.Bold=$true
@@ -961,7 +968,7 @@ function Apply-ReportPresentation($sheet,$plan,$presentation){
  $sheet.Cells.Item($sum,6).Formula=if($presentation.Redistributions.Count){'=SUM(F'+$presentation.FooterFirst+':F'+($sum-1)+')'}else{'=0'}
  $sheet.Cells.Item($sum,6).Font.Color=255
  [void]$sheet.Range("D${before}:E${before}").Merge();Set-ExcelText $sheet $before 4 'ВСЕГО до перераспределений'
- $sheet.Cells.Item($before,6).Formula=('=F'+$presentation.GrandRow+'-F'+$sum)
+ $sheet.Cells.Item($before,6).Formula=('=F'+$presentation.TotalRow+'-F'+$sum)
  $sheet.Range("D${before}:F${before}").Font.Bold=$true
  $sheet.Range("D${heading}:F${before}").WrapText=$true
  Set-ExcelMoneyFormat ($sheet.Range("F$sum")) ("F$sum") (Spaced-ReportNumberFormat $presentation.RedistributionTotal)
